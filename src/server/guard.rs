@@ -83,6 +83,8 @@ fn manages_credentials(name: &str) -> bool {
         "assume_role"
             | "admin_add_service_account"
             | "admin_add_user"
+            | "admin_export_iam"
+            | "admin_import_iam"
             | "admin_set_user_secret_key"
             | "admin_update_service_account"
     )
@@ -568,6 +570,8 @@ mod tests {
             "assume_role",
             "admin_add_service_account",
             "admin_add_user",
+            "admin_export_iam",
+            "admin_import_iam",
             "admin_set_user_secret_key",
             "admin_update_service_account",
         ] {

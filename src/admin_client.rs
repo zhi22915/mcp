@@ -143,6 +143,19 @@ impl AdminClient {
         path_and_query: &str,
         payload: Vec<u8>,
     ) -> Result<(http::response::Parts, Vec<u8>)> {
+        let (request, deadline) = self.signed_request(method, path_and_query, payload)?;
+        let (parts, body) = self.send(request, deadline).await?;
+        Self::checked_answer(parts, body)
+    }
+
+    /// Sign one admin request and pair it with its single transport
+    /// deadline.
+    fn signed_request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        payload: Vec<u8>,
+    ) -> Result<(HttpRequest, Instant)> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -195,8 +208,15 @@ impl AdminClient {
         }
         let request = HttpRequest::try_from(request)
             .context("Failed to prepare the admin request for the transport")?;
-        let (parts, body) = self.send(request, Instant::now() + REQUEST_TIMEOUT).await?;
+        Ok((request, Instant::now() + REQUEST_TIMEOUT))
+    }
 
+    /// Turn a status and a consumed body into the answer or a bounded
+    /// error quoting the body.
+    fn checked_answer(
+        parts: http::response::Parts,
+        body: Vec<u8>,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
         let status = parts.status;
         if !status.is_success() {
             let excerpt: String = String::from_utf8_lossy(&body)
@@ -227,6 +247,51 @@ impl AdminClient {
         Ok((parts, body))
     }
 
+    /// GET one admin route and stream its raw answer body into `sink`
+    /// chunk by chunk, whatever its size: the IAM export answers a ZIP
+    /// archive of a whole deployment, and an 8 MiB client cap would fail
+    /// large deployments for no reason. The transport deadline still
+    /// bounds every chunk read, and a non-success answer is an error
+    /// quoting a bounded excerpt.
+    pub async fn get_streaming_to(
+        &self,
+        path_and_query: &str,
+        mut sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        let (request, deadline) = self.signed_request("GET", path_and_query, Vec::new())?;
+        let (parts, body) = self.send_head(request, deadline).await?;
+        if !parts.status.is_success() {
+            // Consume what the failure answered so the excerpt says why.
+            let body = timeout_at(deadline, read_capped(body, MAX_BODY))
+                .await
+                .context("Timed out reading the admin answer body")??;
+            let excerpt: String = String::from_utf8_lossy(&body)
+                .chars()
+                .take(ERROR_EXCERPT_CHARS)
+                .collect();
+            return Err(anyhow::Error::msg(format!(
+                "The admin API answered {}: {}",
+                parts.status,
+                if excerpt.is_empty() {
+                    "(no body)".to_string()
+                } else {
+                    excerpt
+                }
+            )));
+        }
+        let mut stream = ByteStream::new(body);
+        let mut total = 0u64;
+        while let Some(chunk) = timeout_at(deadline, stream.next())
+            .await
+            .context("Timed out reading the admin answer body")?
+        {
+            let chunk = chunk.context("Failed to read the admin answer")?;
+            sink(&chunk)?;
+            total += chunk.len() as u64;
+        }
+        Ok(total)
+    }
+
     /// Issue one signed admin request and parse the JSON answer.
     ///
     /// `path_and_query` is the already-encoded path with optional query,
@@ -242,6 +307,20 @@ impl AdminClient {
         request: HttpRequest,
         deadline: Instant,
     ) -> Result<(http::response::Parts, Vec<u8>)> {
+        let (parts, body) = self.send_head(request, deadline).await?;
+        let body = timeout_at(deadline, read_capped(body, MAX_BODY))
+            .await
+            .context("Timed out reading the admin answer body")??;
+        Ok((parts, body))
+    }
+
+    /// Send the signed request and answer its status, headers, and an
+    /// unread body under the caller's single transport deadline.
+    async fn send_head(
+        &self,
+        request: HttpRequest,
+        deadline: Instant,
+    ) -> Result<(http::response::Parts, SdkBody)> {
         let response = timeout_at(deadline, self.connector.call(request))
             .await
             .context("Timed out waiting for the admin endpoint")?
@@ -258,9 +337,6 @@ impl AdminClient {
             .try_into_http1x()
             .context("The admin answer is not a valid HTTP response")?
             .into_parts();
-        let body = timeout_at(deadline, read_capped(body, MAX_BODY))
-            .await
-            .context("Timed out reading the admin answer body")??;
         Ok((parts, body))
     }
 

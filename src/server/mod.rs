@@ -6437,11 +6437,6 @@ impl RustfsMcpServer {
 
     /// GET an admin path and answer the raw body: the IAM export speaks ZIP,
     /// which the JSON-answering admin_get cannot read.
-    async fn admin_get_bytes(&self, path: &str) -> anyhow::Result<Vec<u8>> {
-        let admin = self.admin()?;
-        admin.get_bytes(path).await
-    }
-
     #[tool(
         description = "Admin: show the server identity and counters (mode, deployment ID, bucket/object counts, usage). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -7365,7 +7360,9 @@ impl RustfsMcpServer {
             "/rustfs/admin/v3/set-user-secret-key?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
-        let body = serde_json::json!({ "secretKey": req.secret_key });
+        // The backend's SetUserSecretKeyRequest takes snake_case and has
+        // no camelCase alias: one spelling works, the other is a 400.
+        let body = serde_json::json!({ "secret_key": req.secret_key });
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -7717,6 +7714,7 @@ impl RustfsMcpServer {
         let mut total = 0usize;
         if let Some(per_user) = value.as_object() {
             for (user, keys) in per_user {
+                let mut listed = false;
                 for (kind, name) in [
                     ("serviceAccounts", "service account"),
                     ("stsKeys", "STS credential"),
@@ -7724,6 +7722,7 @@ impl RustfsMcpServer {
                     if let Some(entries) = keys.get(kind).and_then(|v| v.as_array()) {
                         for entry in entries {
                             total += 1;
+                            listed = true;
                             let access_key = entry
                                 .get("accessKey")
                                 .and_then(|v| v.as_str())
@@ -7738,6 +7737,15 @@ impl RustfsMcpServer {
                             ));
                         }
                     }
+                }
+                if !listed {
+                    // A users-only listing answers every user as a top-level
+                    // key with empty arrays: the user itself is the entry.
+                    total += 1;
+                    lines.push_str(&format!(
+                        "• {user}: IAM user (no service-account or STS keys in this \
+                         listing)\n"
+                    ));
                 }
             }
         }
@@ -7893,10 +7901,6 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminExportIamRequest>,
     ) -> String {
-        let archive = match self.admin_get_bytes("/rustfs/admin/v3/export-iam").await {
-            Ok(archive) => archive,
-            Err(e) => return Self::admin_error("Failed to export the IAM state", e),
-        };
         let destination = std::path::PathBuf::from(&req.file_path);
         if let Some(parent) = destination
             .parent()
@@ -7908,10 +7912,37 @@ impl RustfsMcpServer {
                 anyhow::Error::new(e),
             );
         }
-        if let Err(e) = tokio::fs::write(&destination, &archive).await {
+        // The archive lands in an owner-only staged file and is published
+        // atomically once the whole body arrived: the secrets inside must
+        // not sit under the default umask for other local users, and an
+        // interrupted export must not leave a truncated archive behind.
+        let mut staged = match stage_owner_only_file(&destination) {
+            Ok(staged) => staged,
+            Err(e) => return Self::admin_error("Failed to stage the export archive", e),
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let total = {
+            let sink = &mut staged;
+            admin
+                .get_streaming_to("/rustfs/admin/v3/export-iam", |chunk| {
+                    std::io::Write::write_all(sink, chunk).map_err(anyhow::Error::new)
+                })
+                .await
+        };
+        let total = match total {
+            Ok(total) => total,
+            Err(e) => return Self::admin_error("Failed to export the IAM state", e),
+        };
+        if let Err(e) = staged.persist(&destination) {
             return Self::admin_error(
-                &format!("Failed to write the archive to '{}'", destination.display()),
-                anyhow::Error::new(e),
+                &format!(
+                    "Failed to publish the archive to '{}'",
+                    destination.display()
+                ),
+                anyhow::Error::new(e.error),
             );
         }
         let absolute = destination
@@ -7920,7 +7951,7 @@ impl RustfsMcpServer {
             .unwrap_or_else(|_| destination.display().to_string());
         let fields = vec![
             ("Saved To", absolute.clone()),
-            ("Size (bytes)", archive.len().to_string()),
+            ("Size (bytes)", total.to_string()),
             (
                 "Contents",
                 "policies, users, groups, service accounts, policy mappings".to_string(),
@@ -7930,8 +7961,9 @@ impl RustfsMcpServer {
             Self::admin_json_answer("IAM state exported!", fields, &serde_json::Value::Null);
         text.push_str(&format!(
             "\n⚠️ **Note:** The archive at `{absolute}` carries every user's and service \
-             account's secret key. Store it where only admins can read it. Restore it \
-             into a server with admin_import_iam."
+             account's secret key. It was written owner-only (0600 on Unix) — keep it \
+             that way wherever it travels next. Restore it into a server with \
+             admin_import_iam."
         ));
         text
     }
@@ -7947,7 +7979,7 @@ impl RustfsMcpServer {
         // The server refuses imports above 10 MiB of compressed archive;
         // checking here names the limit before anything is read twice.
         const MAX_IMPORT_BYTES: u64 = 10 * 1024 * 1024;
-        let archive = match tokio::fs::File::open(&req.file_path).await {
+        let mut archive = match tokio::fs::File::open(&req.file_path).await {
             Ok(file) => file,
             Err(e) => {
                 return Self::admin_error(
@@ -7956,32 +7988,29 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let metadata = match archive.metadata().await {
-            Ok(metadata) => metadata,
-            Err(e) => {
-                return Self::admin_error(
-                    &format!("Failed to read the size of '{}'", req.file_path),
-                    anyhow::Error::new(e),
-                );
-            }
-        };
-        if metadata.len() > MAX_IMPORT_BYTES {
-            return format!(
-                "❌ **Archive '{}' is too large**\n\n\
-                 It is {} bytes; the server accepts at most {} bytes of compressed \
-                 archive.",
-                req.file_path,
-                metadata.len(),
-                MAX_IMPORT_BYTES
-            );
-        }
-        let mut archive = archive;
+        // The read itself is bounded, not the file's reported size: an
+        // archive that grows after a size check, or a special file that
+        // reports none, would otherwise make this read unbounded.
         use tokio::io::AsyncReadExt as _;
         let mut payload = Vec::new();
-        if let Err(e) = archive.read_to_end(&mut payload).await {
+        if let Err(e) = (&mut archive)
+            .take(MAX_IMPORT_BYTES + 1)
+            .read_to_end(&mut payload)
+            .await
+        {
             return Self::admin_error(
                 &format!("Failed to read the archive '{}'", req.file_path),
                 anyhow::Error::new(e),
+            );
+        }
+        if payload.len() as u64 > MAX_IMPORT_BYTES {
+            return format!(
+                "❌ **Archive '{}' is too large**\n\n\
+                 It holds at least {} bytes; the server accepts at most {} bytes of \
+                 compressed archive.",
+                req.file_path,
+                payload.len(),
+                MAX_IMPORT_BYTES
             );
         }
         // A ZIP archive starts with the local file header 'PK\x03\x04' or,
@@ -8391,6 +8420,26 @@ impl RustfsMcpServer {
         }
         text
     }
+}
+
+/// Stage a sibling file of `destination` that only its owner can read
+/// (0600 on Unix): the IAM export archive carries every secret key, and a
+/// default-umask file would hand them to every local user of the
+/// directory. The staged file is returned open; publish it with
+/// `persist`, which atomically replaces the destination.
+fn stage_owner_only_file(destination: &std::path::Path) -> anyhow::Result<tempfile::NamedTempFile> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rustfs-iam-export-").suffix(".zip");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(builder.tempfile_in(parent)?)
 }
 
 /// The number of entries a list answer carries, for the summary line.
@@ -9465,7 +9514,7 @@ mod tests {
         );
         assert_eq!(
             request.body_text(),
-            r#"{"secretKey":"correct-horse-battery"}"#
+            r#"{"secret_key":"correct-horse-battery"}"#
         );
     }
 
@@ -9621,6 +9670,7 @@ mod tests {
             let (service_accounts, sts_keys) = match request.query("listType") {
                 Some("svcacc-only") => (svc, serde_json::json!([])),
                 Some("sts-only") => (serde_json::json!([]), sts),
+                Some("users-only") => (serde_json::json!([]), serde_json::json!([])),
                 _ => (svc, sts),
             };
             Answer::ok(
@@ -9667,9 +9717,13 @@ mod tests {
                 Some("svcacc-only"),
             ))
             .await;
-        assert!(output.contains("**Access Keys:** 1"), "{output}");
+        assert!(output.contains("**Access Keys:** 2"), "{output}");
         assert!(
             output.contains("• alice / svc-a: service account"),
+            "{output}"
+        );
+        assert!(
+            output.contains("• bob: IAM user (no service-account or STS keys"),
             "{output}"
         );
         assert!(
@@ -9684,7 +9738,7 @@ mod tests {
         let output = server
             .admin_list_access_keys_bulk(make(None, Some(true), Some("sts-only")))
             .await;
-        assert!(output.contains("**Access Keys:** 1"), "{output}");
+        assert!(output.contains("**Access Keys:** 2"), "{output}");
         assert!(
             output.contains("• alice / sts-a: STS credential"),
             "{output}"
@@ -9692,6 +9746,21 @@ mod tests {
         assert_eq!(
             endpoint.requests()[2].target,
             "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=sts-only"
+        );
+
+        // A users-only listing answers every user as a top-level key with
+        // empty arrays: the users themselves are the listed entries.
+        let output = server
+            .admin_list_access_keys_bulk(make(None, None, Some("users-only")))
+            .await;
+        assert!(output.contains("**Access Keys:** 2"), "{output}");
+        assert!(
+            output.contains("• alice: IAM user (no service-account or STS keys"),
+            "{output}"
+        );
+        assert!(
+            output.contains("• bob: IAM user (no service-account or STS keys"),
+            "{output}"
         );
     }
 
@@ -9793,6 +9862,48 @@ mod tests {
             request.target,
             "/rustfs/admin/v3/set-group-status?group=dev%20team&status=disabled"
         );
+    }
+
+    /// The export streams the whole archive, one past the JSON answer cap,
+    /// and stages it owner-only before publishing it at the destination.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iam_export_streams_a_large_archive_into_an_owner_only_file() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let archive: Vec<u8> = [b'P', b'K', 3, 4]
+            .into_iter()
+            .chain(std::iter::repeat_n(0xABu8, 8 * 1024 * 1024 + 17))
+            .collect();
+        let endpoint = FakeS3::start({
+            let archive = archive.clone();
+            move |_| Answer::binary(archive.clone())
+        });
+        let server = admin_server(&endpoint).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = dir.path().join("iam-assets.zip");
+        let output = server
+            .admin_export_iam(Parameters(AdminExportIamRequest {
+                file_path: path.display().to_string(),
+            }))
+            .await;
+        assert!(output.contains("IAM state exported!"), "{output}");
+        assert!(
+            output.contains(&format!("**Size (bytes):** {}", archive.len())),
+            "{output}"
+        );
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), archive.len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o600,
+                "the staged archive is owner-only"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
