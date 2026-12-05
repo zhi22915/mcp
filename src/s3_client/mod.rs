@@ -56,6 +56,7 @@ mod upload_content;
 mod upload_file;
 mod upload_options;
 use upload_options::validate_sse_customer_pair;
+pub(crate) use upload_options::validate_sse_pair;
 mod upload_part;
 mod versioning;
 mod website;

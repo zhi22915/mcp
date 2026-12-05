@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use super::super::copy_source::copy_source_header;
-use super::super::{Checksum, S3Client, ensure_part_number, upload_options::part_checksum};
+use super::super::upload_options::{part_checksum, validate_sse_pair};
+use super::super::{Checksum, S3Client, ensure_part_number};
 
 /// Inclusive byte range of the source object copied into one part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,11 @@ impl S3Client {
     /// it. Record the returned ETag for the completion call. The storage
     /// computes the checksum of a copied part itself, so a multipart upload
     /// created with a checksum algorithm needs nothing extra here.
+    ///
+    /// A source written with an SSE-C customer key is read with it — such a
+    /// source answers `400` without the pair — so `copy_source_sse_customer_algorithm`
+    /// and `copy_source_sse_customer_key` name the pair; they are validated
+    /// together before anything is sent.
     // Each parameter maps to one header of S3's UploadPartCopy request, so
     // the call keeps them separate instead of hiding them in a struct.
     #[allow(clippy::too_many_arguments)]
@@ -137,6 +143,8 @@ impl S3Client {
         source_key: &str,
         source_version_id: Option<&str>,
         range: Option<CopyRange>,
+        copy_source_sse_customer_algorithm: Option<&str>,
+        copy_source_sse_customer_key: Option<&str>,
     ) -> Result<CopiedPart> {
         self.upload_part_copy_with_checksum(
             bucket_name,
@@ -147,6 +155,8 @@ impl S3Client {
             source_key,
             source_version_id,
             range,
+            copy_source_sse_customer_algorithm,
+            copy_source_sse_customer_key,
         )
         .await
         .map(|(part, _)| part)
@@ -164,6 +174,8 @@ impl S3Client {
         source_key: &str,
         source_version_id: Option<&str>,
         range: Option<CopyRange>,
+        copy_source_sse_customer_algorithm: Option<&str>,
+        copy_source_sse_customer_key: Option<&str>,
     ) -> Result<(CopiedPart, Option<Checksum>)> {
         info!(
             "Copying part {} for multipart upload '{}': s3://{}/{} -> s3://{}/{}",
@@ -171,6 +183,11 @@ impl S3Client {
         );
 
         ensure_part_number(part_number)?;
+        let source_encryption = validate_sse_pair(
+            "copy_source_sse_customer",
+            copy_source_sse_customer_algorithm,
+            copy_source_sse_customer_key,
+        )?;
 
         let mut request = self
             .client
@@ -185,6 +202,12 @@ impl S3Client {
                 source_version_id,
             ));
 
+        if let Some(pair) = source_encryption {
+            request = request
+                .copy_source_sse_customer_algorithm(pair.algorithm)
+                .copy_source_sse_customer_key(pair.key.as_str())
+                .copy_source_sse_customer_key_md5(pair.key_md5.as_str());
+        }
         if let Some(range) = range {
             request = request.copy_source_range(range.to_header());
         }
@@ -440,6 +463,74 @@ mod tests {
         let part = copied_part(1, &output).unwrap();
         assert_eq!(part.etag, "\"etag\"");
         assert_eq!(part.last_modified, None);
+    }
+
+    /// A source under a customer key is copied with the pair, the key's MD5
+    /// included; a broken pair is refused before the request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_part_copy_carries_the_source_customer_key() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+        const KEY_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+
+        let endpoint =
+            FakeS3::start(|_| Answer::ok("<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .upload_part_copy(
+                "dst",
+                "assembled.bin",
+                "upload-1",
+                1,
+                "src",
+                "secret.txt",
+                None,
+                None,
+                Some("AES256"),
+                Some(KEY),
+            )
+            .await
+            .unwrap();
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("x-amz-copy-source-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            request.header("x-amz-copy-source-server-side-encryption-customer-key"),
+            Some(KEY)
+        );
+        assert_eq!(
+            request.header("x-amz-copy-source-server-side-encryption-customer-key-md5"),
+            Some(KEY_MD5)
+        );
+
+        let error = client
+            .upload_part_copy(
+                "dst",
+                "assembled.bin",
+                "upload-1",
+                2,
+                "src",
+                "secret.txt",
+                None,
+                None,
+                Some("AES256"),
+                None,
+            )
+            .await
+            .expect_err("a half pair is refused");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(
+                "copy_source_sse_customer_algorithm and copy_source_sse_customer_key go together"
+            ),
+            "{error}"
+        );
+        assert_eq!(endpoint.requests().len(), 1, "nothing more was sent");
     }
 
     #[test]
